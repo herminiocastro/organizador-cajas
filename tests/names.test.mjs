@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {chooseNameReadings,employeeName} from '../site/mot-reader.js';
+import {chooseNameReadings,refineNameReadings,employeeName} from '../site/mot-reader.js';
 import {rememberName,confirmedName} from '../site/name-memory.js';
 
 test('independent name readings favor agreement and flag conflicting letters',()=>{
@@ -20,4 +20,11 @@ test('confirmed spelling is reused only for the same reading, never a guessed si
   assert.equal(confirmedName(memory,'Nombre pendiente 1'),null);
   assert.equal(confirmedName({},'toString'),null);
   assert.deepEqual(rememberName({},'Nombre pendiente 1','Alicia Pérez'),{});
+});
+
+test('extra crops change a name only when independent crops agree on the same spelling',()=>{
+ const reading=(name,confidence)=>({name,confidence});
+ const original=[reading('Luca Ramos',91),reading('Luca Ramos',87),reading('Lucia Ramos',89)];
+ assert.equal(refineNameReadings(original,[reading('Lucia Ramos',94),reading('Luce Ramos',93)]).name,'Luca Ramos');
+ assert.equal(refineNameReadings(original,[reading('Lucia Ramos',94),reading('Lucia Ramos',95)]).name,'Lucia Ramos');
 });

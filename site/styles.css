@@ -15,3 +15,4 @@ main{padding-top:18px}.date-field{max-width:240px;margin:18px 0 22px}.sheet-bloc
   #generate { width:100%; max-width:420px; min-height:48px; font-size:14px; white-space:normal; }
   body:has(#step2:not([hidden])) #toast { bottom:calc(90px + env(safe-area-inset-bottom, 0px)); }
 }
+.rotate-photo{margin-top:8px}.summary-edit{border:0;background:transparent;padding:0;text-align:left;color:var(--green);font-weight:750;text-decoration:underline;text-underline-offset:2px;min-height:32px}.summary-check{background:#fffaf0}.summary-list li:has(.summary-edit:focus-visible){outline:2px solid #7aab37}#personEditor{scroll-margin:20px}

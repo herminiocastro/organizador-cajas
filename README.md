@@ -1,4 +1,4 @@
-# Organizador de cajas · MVP 0.3.3
+# Organizador de cajas · MVP 0.3.5
 
 Organizador básico de cajas para la coordinadora de la tienda de Herminio. Web estática, instalable y gratuita. No utiliza una API generativa, cuentas ni servidor de pago. El OCR y el análisis de píxeles se ejecutan localmente.
 
@@ -109,3 +109,11 @@ El recorte individual amplía su margen izquierdo a partir del texto localizado,
 Las correcciones de nombres se recuerdan solo en este navegador para una lectura idéntica (sin distinguir mayúsculas o acentos), sin elegir otra persona por semejanza. Borrar la sesión también borra estas correcciones. La nueva versión requiere volver a analizar las fotos; no transforma un proyecto antiguo sin sus imágenes.
 
 Se mantienen el motor de asignación y el formato PDF. La comparación con una hoja manuscrita puede revelar movimientos de sección y decisiones de prioridad que no están expresados en las casillas grises; no se incorporan como reglas generales a partir de un único día. Las fotos, nombres de las pruebas y resultados privados no se incluyen en el repositorio.
+
+## Comprobación antes de imprimir · MVP 0.3.5
+
+- La app comprueba si las dos fotos parecen copias de una misma cara y permite girarlas sin tener que repetirlas.
+- Los nombres dudosos pasan por varias lecturas con distintos encuadres; las alternativas no cambian el nombre propuesto sin coincidencia exacta en al menos dos recortes adicionales.
+- En el resumen se resaltan las filas dudosas. Al tocar un nombre se abre el editor con la fila impresa y el horario de esa foto; el tramo de corrección empieza en la primera media hora dudosa, si hay una.
+- Las filas con varios grises consecutivos sin confirmar se conservan para revisar, no se asignan a cajas automáticamente.
+- Las incidencias no se ocultan ni se inventan relevos. Se mantienen el orden de cajas y el PDF. Las fotos y los horarios usados para probar el lector no se publican.

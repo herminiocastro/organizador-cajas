@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {classifyMotCell,detectLayout,detectHourAnchors,timeX,sampleMotRow,employeeName} from '../site/mot-reader.js';
+import {classifyMotCell,detectLayout,detectHourAnchors,timeX,sampleMotRow,employeeName,nearDuplicateMot} from '../site/mot-reader.js';
 function fixture(){
  const width=1000,height=1400,data=new Uint8ClampedArray(width*height*4);data.fill(245);for(let i=3;i<data.length;i+=4)data[i]=255;
  const paint=(x,y,rgb)=>{x=Math.round(x);y=Math.round(y);if(x<0||x>=width||y<0||y>=height)return;const p=(y*width+x)*4;data[p]=rgb[0];data[p+1]=rgb[1];data[p+2]=rgb[2];};
@@ -30,4 +30,14 @@ test('clock interpolation uses measured marks rather than a uniform full-photo g
 });
 test('employee names are cleaned without requiring a correctly recognised A/B label',()=>{
  assert.equal(employeeName('Ana García | A'), 'Ana García');assert.equal(employeeName('Ana García'), 'Ana García');
+});
+
+test('similar copies of one face are rejected, but distinct grids and blank photos are not',()=>{
+ const first=Array.from({length:64*64},(_,i)=>50+(i*19+Math.floor(i/64)*7)%190);
+ const copy=first.map((v,i)=>v+(i%7)-3);
+ const other=first.map((v,i)=>i%5===0?240-v:v);
+ assert.equal(nearDuplicateMot(first,copy),true);
+ assert.equal(nearDuplicateMot(first,other),false);
+ assert.equal(nearDuplicateMot(first,other.slice(0,100)),false);
+ assert.equal(nearDuplicateMot(first.map(()=>130),first.map(()=>130)),false);
 });

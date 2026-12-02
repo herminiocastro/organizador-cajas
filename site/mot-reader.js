@@ -1,5 +1,6 @@
 // Geometry is measured from the photographed MOT, never from employee names or a saved rota.
 import {slots,cleanName,clock} from './engine.js';
+export const READER_VERSION=5;
 const median=a=>{if(!a.length)return 0;const b=[...a].sort((x,y)=>x-y);return b[Math.floor(b.length/2)];};
 function integral(values,w,h){const out=new Uint32Array((w+1)*(h+1));for(let y=0;y<h;y++){let sum=0;for(let x=0;x<w;x++){sum+=values[y*w+x];out[(y+1)*(w+1)+x+1]=out[y*(w+1)+x+1]+sum;}}return out;}
 function area(sum,w,h,x,y,rx,ry){const l=Math.max(0,x-rx),r=Math.min(w,x+rx+1),t=Math.max(0,y-ry),b=Math.min(h,y+ry+1),s=w+1;return {sum:sum[b*s+r]-sum[t*s+r]-sum[b*s+l]+sum[t*s+l],n:(r-l)*(b-t)};}
@@ -57,6 +58,15 @@ export function chooseNameReadings(readings){
   const best=choices.sort((a,b)=>b.score-a.score)[0],agreement=choices.filter(c=>c.key===best.key).length;
   return {name:best.name,confidence:Math.round(best.confidence),uncertain:best.confidence<65||agreement<2||choices.some(c=>c.confidence>=65&&c.key!==best.key)};
 }
+export function refineNameReadings(original,additional){
+  const first=chooseNameReadings(original);
+  if(!additional.length)return first;
+  const refined=chooseNameReadings([...original,...additional]);
+  // Near-spellings are not independent confirmations; require exact agreement
+  // from at least two extra views before changing the displayed person.
+  const key=nameKey(refined.name);
+  return key&&key!==nameKey(first.name)&&additional.filter(r=>nameKey(r.name)===key&&r.confidence>=50).length<2?first:refined;
+}
 function nameAlignment(layout,lines){const circles=layout.sections.flatMap(s=>s.rows.map(r=>r.circle));const hints=lines.filter(l=>plausibleName(l.text)).map(l=>({y:(l.bbox.y0+l.bbox.y1)/2}));let best={score:-1,a:1,b:0};for(let a=.94;a<=1.041;a+=.0025)for(let b=-30;b<=30;b++){let score=0;for(const circle of circles){const distance=Math.min(...hints.map(l=>Math.abs(a*circle.y+b-l.y)),100);score+=Math.max(0,1-(distance/9)**2);}if(score>best.score)best={score,a,b};}const reliable=best.score>=Math.min(5,circles.length*.5);return {...best,...(!reliable?{a:1,b:0}:{}),reliable};}
 export function classifyMotCell(p,bg){
   const ratio=mean(p)/Math.max(30,mean(bg)),relative=p.map((v,k)=>v/Math.max(30,bg[k])),chroma=(Math.max(...relative)-Math.min(...relative))*255;
@@ -81,8 +91,8 @@ export function sampleMotRow(img,section,row,amWords=[]){
   for(const word of amWords){const x=(word.bbox.x0+word.bbox.x1)/2,y=(word.bbox.y0+word.bbox.y1)/2;if(x<section.left||x>section.right)continue;const expected=section.path[Math.round(x)]+row.offset;if(Math.abs(y-expected)>8)continue;const cell=Math.floor((x-section.left)/section.step),i=cell-(540-300)/30;if(i>=0&&i<states.length){states[i]='descanso';}}
   return {states,evidence};
 }
-export function namePatch(img,circle,alignment,dy=0,binary=false,leftHint=null){
-  const left=Math.round(leftHint??img.width*.055),right=Math.round(circle.x-img.width*.01),width=right-left,height=24,cx=(left+right)/2,cy=alignment.a*circle.y+alignment.b+dy,gray=img.gray||new Float64Array(img.width*img.height);
+export function namePatch(img,circle,alignment,dy=0,binary=false,leftHint=null,contrast=2.2,height=24){
+  const left=Math.round(leftHint??img.width*.055),right=Math.round(circle.x-img.width*.01),width=right-left,cx=(left+right)/2,cy=alignment.a*circle.y+alignment.b+dy,gray=img.gray||new Float64Array(img.width*img.height);
   if(!img.gray){for(let p=0;p<gray.length;p++)gray[p]=(img.data[p*4]+img.data[p*4+1]+img.data[p*4+2])/3;img.gray=gray;}
   // Flatten the photographed baseline before asking OCR to read a single employee line.
   let bestSlope=0,bestScore=-1;
@@ -90,7 +100,7 @@ export function namePatch(img,circle,alignment,dy=0,binary=false,leftHint=null){
   const scale=5,border=12,outWidth=width*scale+border*2,outHeight=height*scale+border*2,data=new Uint8ClampedArray(outWidth*outHeight*4);data.fill(255);
   // Interpolate the original pixels instead of enlarging jagged square blocks.
   const at=(x,y)=>gray[Math.max(0,Math.min(img.height-1,y))*img.width+Math.max(0,Math.min(img.width-1,x))];
-  for(let xx=0;xx<width*scale;xx++){const sx=left+xx/scale,ix=Math.floor(sx),fx=sx-ix,paper=median([at(ix,Math.round(cy-23)),at(ix,Math.round(cy+23)),at(ix,Math.round(cy-18)),at(ix,Math.round(cy+18))]);for(let yy=0;yy<height*scale;yy++){const sy=cy+bestSlope*(sx-cx)+yy/scale-height/2,iy=Math.floor(sy),fy=sy-iy,v=(at(ix,iy)*(1-fx)+at(ix+1,iy)*fx)*(1-fy)+(at(ix,iy+1)*(1-fx)+at(ix+1,iy+1)*fx)*fy,q=binary?(v<paper-20?0:255):Math.max(0,Math.min(255,255-(paper-v)*2.2)),p=((yy+border)*outWidth+xx+border)*4;data[p]=data[p+1]=data[p+2]=q;}}
+  for(let xx=0;xx<width*scale;xx++){const sx=left+xx/scale,ix=Math.floor(sx),fx=sx-ix,paper=median([at(ix,Math.round(cy-23)),at(ix,Math.round(cy+23)),at(ix,Math.round(cy-18)),at(ix,Math.round(cy+18))]);for(let yy=0;yy<height*scale;yy++){const sy=cy+bestSlope*(sx-cx)+yy/scale-height/2,iy=Math.floor(sy),fy=sy-iy,v=(at(ix,iy)*(1-fx)+at(ix+1,iy)*fx)*(1-fy)+(at(ix,iy+1)*(1-fx)+at(ix+1,iy+1)*fx)*fy,q=binary?(v<paper-20?0:255):Math.max(0,Math.min(255,255-(paper-v)*contrast)),p=((yy+border)*outWidth+xx+border)*4;data[p]=data[p+1]=data[p+2]=q;}}
 
   return {width:outWidth,height:outHeight,data,slope:bestSlope};
 }
@@ -114,15 +124,25 @@ export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}
   for(const [index,{section,row,sectionIndex,rowIndex}]of allRows.entries()){
     const lines=nameLines.filter(l=>{const cy=(l.bbox.y0+l.bbox.y1)/2;return cy>=index*rowHeight&&cy<(index+1)*rowHeight;});let text=lines.map(l=>l.text).join(' '),name=employeeName(text),confidence=lines.length?Math.round(lines.reduce((n,l)=>n+l.confidence,0)/lines.length):0;
 
-    const sampled=sampleMotRow(img,section,row),candidates=[{name,confidence}];
+    const sampled=sampleMotRow(img,section,row),candidates=[{name,confidence}],additional=[];let nameUncertain=true;
     if(rowHints[index])candidates.push({name:employeeName(rowHints[index].text),confidence:rowHints[index].confidence});
     if(sampled.states.includes('caja')){
       await worker.setParameters({tessedit_pageseg_mode:'7'});
       for(const binary of [false,true]){const patch=binary?namePatch(img,row.circle,alignment,0,true,rowHints[index]?Math.max(img.width*.025,rowHints[index].bbox.x0-12):null):patches[index];const alternative=await worker.recognize(canvasWithData(factory,patch),{}, {text:true,tsv:true}),words=tsvWords(alternative.data.tsv);candidates.push({name:employeeName(alternative.data.text),confidence:words.reduce((n,w)=>n+w.confidence,0)/Math.max(1,words.length)});}
+      // Read ambiguous rows again using gentler contrast and a tighter crop.
+      // Keep crop coordinates tied to this row, never to another employee's OCR.
+      if(chooseNameReadings(candidates).uncertain){
+        const hint=rowHints[index],left=hint?Math.max(img.width*.02,hint.bbox.x0-17):img.width*.04;
+        for(const [dy,contrast,height] of [[0,1.35,21],[-2,1.7,21],[2,1.5,23]]){
+          const patch=namePatch(img,row.circle,alignment,dy,false,left,contrast,height);
+          const alt=await worker.recognize(canvasWithData(factory,patch),{}, {text:true,tsv:true}),words=tsvWords(alt.data.tsv);
+          additional.push({name:employeeName(alt.data.text),confidence:words.reduce((n,w)=>n+w.confidence,0)/Math.max(1,words.length)});
+        }
+      }
       onProgress(`Comprobando nombres (${index+1}/${allRows.length})`,.3+.32*(index+1)/allRows.length);
-      const chosen=chooseNameReadings(candidates);name=chosen.name;confidence=chosen.confidence;
+      const chosen=refineNameReadings(candidates,additional);name=chosen.name;confidence=chosen.confidence;nameUncertain=chosen.uncertain;
     }
-    const id=crypto.randomUUID(),person={id,name:plausibleName(name)?name:`Nombre pendiente ${index+1}`,source:photo.id,sourceY:row.circle.y,sourceRow:{sectionIndex,rowIndex},states:sampled.states,confidence,reviewed:false,box:'',priority:0,nameUncertain:confidence<65||!plausibleName(name)||chooseNameReadings(candidates).uncertain,readerVersion:4};
+    const id=crypto.randomUUID(),person={id,name:plausibleName(name)?name:`Nombre pendiente ${index+1}`,source:photo.id,sourceY:row.circle.y,sourceRow:{sectionIndex,rowIndex},states:sampled.states,confidence,reviewed:false,box:'',priority:0,nameUncertain:confidence<65||!plausibleName(name)||nameUncertain,readerVersion:READER_VERSION};
     // A single white cell inside coloured/grey work with text is a candidate AM, not an assumed break.
     for(let cell=1;cell<37;cell++){const {x:xx,y:yy}=rowPoint(img,section,row,300+(cell+.5)*30),p=pixel(img,xx,yy,Math.round(section.step*.5),6),bg=background(img,xx,yy);if(mean(p)<mean(bg)*.70||Math.max(...p)-Math.min(...p)>30)continue;let dark=0,total=0;for(let dy=-4;dy<=4;dy++)for(let dx=-5;dx<=5;dx++){const at=(Math.round(yy+dy)*img.width+Math.round(xx+dx))*4;if(at<0||at+2>=img.data.length)continue;total++;if((img.data[at]+img.data[at+1]+img.data[at+2])/3<mean(bg)-25)dark++;}const left=pixel(img,timeX(section,300+(cell-.5)*30),section.path[Math.round(timeX(section,300+(cell-.5)*30))]+row.offset),right=pixel(img,timeX(section,300+(cell+1.5)*30),section.path[Math.round(timeX(section,300+(cell+1.5)*30))]+row.offset);if(dark<4||dark>total*.8||!isInk(left,bg)||!isInk(right,bg))continue;amPatches.push(stripPatch(img,section,{...row,offset:yy-section.path[Math.round(xx)]},xx-section.step*.46,section.step*.92));amRows.push({person,cell});}
     people.push(person);diagnostics.push({id,section:sectionIndex,row:rowIndex,cashSlots:person.states.filter(s=>s==='caja').length,uncertainSlots:person.states.filter(s=>s==='duda').length});
@@ -131,13 +151,26 @@ export async function readMotPhoto(photo,worker,{canvasFactory,onProgress=()=>{}
   onProgress('Comprobando las marcas AM de los descansos',.65);
   if(amPatches.length){const rowHeight=120,amBatch=factory(180,rowHeight*amPatches.length),c=amBatch.getContext('2d');c.fillStyle='white';c.fillRect(0,0,amBatch.width,amBatch.height);amPatches.forEach((p,i)=>{const levels=[];for(let k=0;k<p.data.length;k+=4)levels.push((p.data[k]+p.data[k+1]+p.data[k+2])/3);const paper=median(levels);for(let k=0;k<p.data.length;k+=4){const value=(p.data[k]+p.data[k+1]+p.data[k+2])/3<paper-18?0:255;p.data[k]=p.data[k+1]=p.data[k+2]=value;}const columns=[];let ink=0;const top=Math.round(p.height*.2),bottom=Math.round(p.height*.8);for(let xx=4;xx<p.width-4;xx++){let count=0;for(let yy=top;yy<bottom;yy++)if(p.data[(yy*p.width+xx)*4]===0)count++;if(count>=2&&count<(bottom-top)*.85){columns.push(xx);ink+=count;}}const span=columns.length?columns.at(-1)-columns[0]+1:0;if(span>p.width*.48&&span<p.width*.95&&ink/(p.width*(bottom-top))>.05){const {person,cell}=amRows[i],slot=cell-8;if(slot>=0&&slot<slots.length)person.states[slot]='descanso';amRows[i].shapeConfirmed=true;}c.drawImage(canvasWithData(factory,p),25,i*rowHeight+10);});const recognized=await worker.recognize(amBatch,{}, {text:true,tsv:true});for(const word of tsvWords(recognized.data.tsv)){const index=Math.floor((word.bbox.y0+word.bbox.y1)/2/rowHeight);if(!amRows[index])continue;const text=word.text.replace(/[^a-z]/gi,'').toUpperCase();if(!['AM','AN'].includes(text))continue;const {person,cell}=amRows[index],i=cell-(540-300)/30;if(i>=0&&i<slots.length)person.states[i]='descanso';}}
   // Rows from other sections are retained only if the measured cells actually contain cash or unresolved grey.
-  const relevant=people.filter(p=>p.states.some(s=>s==='caja'));for(const p of relevant){if(p.nameUncertain)warnings.push(`Comprueba el nombre de una fila de la cara ${photo.id==='front'?'delantera':'trasera'}.`);if(!p.states.includes('descanso'))warnings.push(`No se ha confirmado el descanso de ${p.name}.`);}
+  const relevant=people.filter(p=>p.states.includes('caja')||p.states.some((s,i)=>s==='duda'&&p.states[i+1]==='duda'));for(const p of relevant){if(p.nameUncertain)warnings.push(`Comprueba el nombre de una fila de la cara ${photo.id==='front'?'delantera':'trasera'}.`);if(!p.states.includes('descanso'))warnings.push(`No se ha confirmado el descanso de ${p.name}.`);}
   let date=null;if(photo.id==='front'){const dateCanvas=factory(Math.round(img.width*.40*3),Math.round(img.height*.075*3));dateCanvas.getContext('2d').drawImage(canvas,img.width*.055,img.height*.012,img.width*.40,img.height*.075,0,0,dateCanvas.width,dateCanvas.height);normalizeCanvas(dateCanvas);const dateRead=await worker.recognize(dateCanvas);const match=dateRead.data.text.match(/\b(\d{2})[/.](\d{2})[/.](20\d{2})\b/);if(match){const proposed=`${match[3]}-${match[2]}-${match[1]}`;if(!Number.isNaN(Date.parse(proposed)))date=proposed;}}
-  onProgress('Lectura de filas terminada',1);return {people:relevant,warnings,diagnostics:{readerVersion:4,sections:layout.sections.length,rows:allRows.length,scales:layout.sections.map(s=>s.anchors?.map(a=>({time:a.time,x:a.x}))||[]),alignment:{a:alignment.a,b:alignment.b,score:alignment.score},amCandidates:amRows.length,amConfirmed:amRows.filter(a=>a.shapeConfirmed).length,detectedCashiers:relevant.length,unnamedCashiers:relevant.filter(p=>p.name.startsWith('Nombre pendiente')).length,layoutWarnings:layout.warnings.length},date};
+  onProgress('Lectura de filas terminada',1);return {people:relevant,warnings,diagnostics:{readerVersion:READER_VERSION,sections:layout.sections.length,rows:allRows.length,scales:layout.sections.map(s=>s.anchors?.map(a=>({time:a.time,x:a.x}))||[]),alignment:{a:alignment.a,b:alignment.b,score:alignment.score},amCandidates:amRows.length,amConfirmed:amRows.filter(a=>a.shapeConfirmed).length,detectedCashiers:relevant.length,unnamedCashiers:relevant.filter(p=>p.name.startsWith('Nombre pendiente')).length,layoutWarnings:layout.warnings.length},date};
 }
 export function detectHourAnchors(img,section){
   const hits=[];for(let x=section.left;x<=section.right;x++){const y0=section.path[x],bg=Math.max(mean(pixel(img,x,y0-25,2,1)),mean(pixel(img,x,y0+10,2,1)));let count=0;for(let dy=-19;dy<=-3;dy++){const y=Math.round(y0+dy),i=(y*img.width+x)*4,r=img.data[i],g=img.data[i+1],b=img.data[i+2];if((r+g+b)/3<bg-24&&Math.max(r,g,b)-Math.min(r,g,b)<35)count++;}hits.push(count>=1);}
   const groups=[];let start=-1,last=-1;for(let i=0;i<=hits.length+2;i++){if(hits[i]){if(start<0)start=i;last=i;}else if(start>=0&&i-last>2){if(last-start>=1&&last-start<section.step*.9)groups.push({left:section.left+start,right:section.left+last,width:last-start+1});start=-1;}}
   const slots=new Map();for(const g of groups){const hour=Math.round((g.left-section.left-section.step*.17)/(section.step*2))+5;if(hour<5||hour>24)continue;const expected=section.left+(hour-5)*section.step*2;if(Math.abs(g.left-expected)>section.step*.8)continue;const old=slots.get(hour);if(!old||Math.abs(g.left-expected)<Math.abs(old.left-expected))slots.set(hour,g);}
   const first=slots.get(5),pad=first?Math.max(0,Math.min(section.step*.35,first.left-section.left)):section.step*.12;const anchors=[...slots.entries()].map(([hour,g])=>({time:hour*60,x:g.left-pad})).sort((a,b)=>a.time-b.time);return anchors.length>=12?anchors:[];
+}
+
+// Compare downscaled pixels rather than file names: two exports of the same
+// photo can have different encodings. Require both brightness and structure.
+export function nearDuplicateMot(a,b){
+  if(a.length!==b.length||a.length<64)return false;
+  const n=a.length,ma=a.reduce((s,v)=>s+v,0)/n,mb=b.reduce((s,v)=>s+v,0)/n;
+  let varianceA=0,varianceB=0,covariance=0,difference=0;
+  for(let i=0;i<n;i++){
+    const x=a[i]-ma,y=b[i]-mb;
+    varianceA+=x*x;varianceB+=y*y;covariance+=x*y;difference+=Math.abs(a[i]-b[i]);
+  }
+  return varianceA>n*64&&varianceB>n*64&&difference/n<9&&covariance/Math.sqrt(varianceA*varianceB)>.96;
 }

@@ -1,9 +1,10 @@
 import {buildPDF} from './pdf.js';
 import {rememberName,confirmedName} from './name-memory.js';
-import {readMotPhoto,timeX,sampleMotRow,namePatch} from './mot-reader.js';
+import {readMotPhoto,timeX,namePatch,READER_VERSION,nearDuplicateMot} from './mot-reader.js';
 import {OPEN,CLOSE,STEP,slots,clock,STATES,LABELS,extractRows,gridAt,classify,sampleCell,totalMinutes,buildSchedule,validateProject,DEFAULT_BOXES,upgradeProject,halfHourBlocks,SHIFT_PRESETS,shiftRange,rankPeople,personRanges,minute} from './engine.js';
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let photos={},selected=null,worker=null,calClicks=null,busy=false,result=null;
+const photoLoads={front:0,back:0};
 let nameMemory={};try{const saved=JSON.parse(localStorage.getItem('organizador-cajas-nombres-v1')||'{}');if(saved&&typeof saved==='object'&&!Array.isArray(saved))nameMemory=saved;}catch{}
 let project={schema:1,date:localDate(),store:'',people:[],rulesVersion:2,boxes:[...DEFAULT_BOXES],firstId:'',demand:null,demo:false,shift:'morning',shiftStart:540,shiftEnd:870,adjustments:[]};
 function localDate(){const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;}
@@ -14,15 +15,52 @@ function displayResult(){window.scrollTo(0,0);for(let i=1;i<=3;i++){$(`step${i}`
 document.querySelectorAll('[data-step]').forEach(b=>b.onclick=()=>step(Number(b.dataset.step)));
 $('date').value=project.date;$('date').onchange=()=>{project.date=$('date').value;persist();};
 $('help').onclick=()=>$('helpDialog').showModal();$('closeHelp').onclick=()=>$('helpDialog').close();
-for(const key of ['front','back'])$(key).onchange=async e=>{const file=e.target.files[0];if(!file)return;try{
-  if(file.size>30*1024*1024)throw new Error('La foto supera 30 MB. Elige una copia de menor tamaño.');
-  const url=URL.createObjectURL(file),image=new Image();image.src=url;await image.decode();
-  const canvas=document.createElement('canvas'),landscape=image.width>image.height*1.15,ratio=Math.min(1,1800/(landscape?image.height:image.width));canvas.width=Math.round((landscape?image.height:image.width)*ratio);canvas.height=Math.round((landscape?image.width:image.height)*ratio);const ctx=canvas.getContext('2d',{willReadFrequently:true});if(landscape){ctx.translate(canvas.width,0);ctx.rotate(Math.PI/2);ctx.drawImage(image,0,0,canvas.height,canvas.width);}else ctx.drawImage(image,0,0,canvas.width,canvas.height);
-  if(photos[key]?.url)URL.revokeObjectURL(photos[key].url);
-  photos[key]={id:key,url,canvas,image,fileName:file.name,calibration:{leftTop:canvas.width*.22,leftBottom:canvas.width*(key==='front'?.19:.21),rightTop:canvas.width*(key==='front'?.821:.905),rightBottom:canvas.width*(key==='front'?.879:.91),top:0,bottom:canvas.height}};
-  $(`${key}Preview`).src=canvas.toDataURL('image/jpeg',.8);$(`${key}Preview`).hidden=false;$(`${key}Label`).classList.add('has-image');$('analyze').disabled=!photos.front||!photos.back||busy;
-  if(project.people.length)toast('Foto cambiada. Pulsa Analizar para actualizar la lectura; se sustituirá la lista actual.');
-}catch(err){toast(`No se ha podido abrir la foto. ${err.message}`);}};
+function previewPhoto(key){
+  $(key+'Preview').src=photos[key].canvas.toDataURL('image/jpeg',.8);
+  $(key+'Preview').hidden=false;$(key+'Label').classList.add('has-image');
+  $(key+'Rotate').disabled=busy;$(key+'Rotate').hidden=false;
+  $('analyze').disabled=!photos.front||!photos.back||busy;
+}
+function rotatePhoto(canvas){
+  const next=document.createElement('canvas');next.width=canvas.height;next.height=canvas.width;
+  const context=next.getContext('2d',{willReadFrequently:true});
+  context.translate(next.width,0);context.rotate(Math.PI/2);context.drawImage(canvas,0,0);
+  return next;
+}
+function photoPixels(canvas){
+  const small=document.createElement('canvas');small.width=64;small.height=64;
+  const c=small.getContext('2d',{willReadFrequently:true});c.imageSmoothingQuality='high';c.drawImage(canvas,0,0,64,64);
+  const rgba=c.getImageData(0,0,64,64).data;
+  return Array.from({length:4096},(_,i)=>(rgba[4*i]+rgba[4*i+1]+rgba[4*i+2])/3);
+}
+for(const key of ['front','back']){
+  $(key+'Rotate').onclick=()=>{
+    if(busy||!photos[key])return;
+    const rotated=rotatePhoto(photos[key].canvas);
+    photos[key]={...photos[key],canvas:rotated,layout:null,raw:null};
+    previewPhoto(key);
+    if(project.people.length)toast('Foto girada. Vuelve a analizar para actualizar los tramos.');
+  };
+  $(key).onchange=async e=>{
+    const file=e.target.files[0];if(!file)return;
+    const load=++photoLoads[key];
+    let url;
+    try{
+      if(file.size>30*1024*1024)throw new Error('La foto supera 30 MB. Elige una copia de menor tamaño.');
+      url=URL.createObjectURL(file);const image=new Image();image.src=url;await image.decode();
+      if(load!==photoLoads[key]||busy)return;
+      const canvas=document.createElement('canvas'),landscape=image.width>image.height*1.15,ratio=Math.min(1,1800/(landscape?image.height:image.width));
+      canvas.width=Math.round((landscape?image.height:image.width)*ratio);
+      canvas.height=Math.round((landscape?image.width:image.height)*ratio);
+      const ctx=canvas.getContext('2d',{willReadFrequently:true});
+      if(landscape){ctx.translate(canvas.width,0);ctx.rotate(Math.PI/2);ctx.drawImage(image,0,0,canvas.height,canvas.width);}else ctx.drawImage(image,0,0,canvas.width,canvas.height);
+      photos[key]={id:key,canvas};
+      previewPhoto(key);
+      if(project.people.length)toast('Foto cambiada. Vuelve a analizar para actualizar los tramos.');
+    }catch(err){if(load===photoLoads[key])toast(`No se ha podido abrir la foto. ${err.message}`);}
+    finally{if(url)URL.revokeObjectURL(url);}
+  };
+}
 function progress(text,n){$('progressBox').hidden=false;$('progressText').textContent=text;$('progress').value=n;$('progressPercent').textContent=`${Math.round(n)} %`;}
 function tsvLines(tsv,transform={scale:1,x:0,y:0},individual=false){
   const lines=new Map();for(const l of (tsv||'').split('\n').slice(1)){const a=l.split('\t');if(a.length<12||a[0]!=='5'||!a.slice(11).join('\t').trim())continue;const key=a.slice(1,individual?6:5).join('-'),x=Number(a[6])/transform.scale+transform.x,y=Number(a[7])/transform.scale+transform.y,w=Number(a[8])/transform.scale,h=Number(a[9])/transform.scale,word=a.slice(11).join('\t');
@@ -37,30 +75,49 @@ function textCrop(photo){
   for(let i=0;i<im.data.length;i+=4){const v=(im.data[i]+im.data[i+1]+im.data[i+2])/3,q=Math.max(0,Math.min(255,(v-lo)*255/(hi-lo||1)));im.data[i]=im.data[i+1]=im.data[i+2]=q;}ctx.putImageData(im,0,0);return {canvas:c,transform:{scale,x,y}};
 }
 async function getWorker(){if(worker)return worker;if(!window.Tesseract)throw new Error('No se ha cargado el lector local. Recarga la página.');const root=new URL('vendor/',location.href).href;worker=await Tesseract.createWorker('spa',1,{workerPath:root+'worker.min.js',corePath:root,langPath:root,gzip:false,logger:m=>{if(m.status==='loading language traineddata')progress('Cargando lector local por primera vez…',5);}});return worker;}
-async function analyze(){if(busy||!photos.front||!photos.back)return;if(project.people.length&&!confirm('Se sustituirá la lista actual por una nueva lectura. ¿Continuar?'))return;busy=true;$('analyze').disabled=true;$('demo').disabled=true;$('front').disabled=true;$('back').disabled=true;
+async function analyze(){if(busy||!photos.front||!photos.back)return;
+  if(nearDuplicateMot(photoPixels(photos.front.canvas),photoPixels(photos.back.canvas))){
+    const message='Las fotos son demasiado parecidas. Comprueba que has subido el anverso y el reverso, no dos fotos de la misma cara.';
+    progress(message,0);toast(message);return;
+  }
+  if(project.people.length&&!confirm('Se sustituirá la lista actual por una nueva lectura. ¿Continuar?'))return;busy=true;$('analyze').disabled=true;$('demo').disabled=true;$('front').disabled=true;$('back').disabled=true;$('frontRotate').disabled=true;$('backRotate').disabled=true;
   try{progress('Preparando lector local…',2);const w=await getWorker(),people=[];
-    const reports=[],readerWarnings=[];
+    const reports=[],readerWarnings=[],analyzed={};let date=null;
     for(const [index,key] of ['front','back'].entries()){
-      const p=photos[key],reading=await readMotPhoto(p,w,{onProgress:(message,fraction)=>progress(`${key==='front'?'Delante':'Atrás'} · ${message}`,5+index*45+fraction*45)});
+      const p={...photos[key]},reading=await readMotPhoto(p,w,{onProgress:(message,fraction)=>progress(`${key==='front'?'Delante':'Atrás'} · ${message}`,5+index*45+fraction*45)});
       for(const person of reading.people){person.ocrName=person.name;const confirmed=confirmedName(nameMemory,person.name);if(confirmed){person.name=confirmed;person.nameUncertain=false;}}
       people.push(...reading.people);reports.push(reading.diagnostics);readerWarnings.push(...reading.warnings);
-      if(reading.date){project.date=reading.date;$('date').value=reading.date;}
+      analyzed[key]=p;if(reading.date)date=reading.date;
     }
-    project.readerVersion=4;project.readerDiagnostics=reports;project.readerWarnings=readerWarnings;
-    project.people=people;project.demo=false;project.firstId='';project.adjustments=[];selected=people[0]?.id;progress(`Lectura terminada: ${people.length} personas propuestas. Revisa cada fila.`,100);persist();
     if(!people.length)throw new Error('No se han podido detectar filas con suficiente claridad. Prueba fotos más nítidas o abre el ejemplo y añade los datos para ensayar el organizador.');
+    photos=analyzed;if(date){project.date=date;$('date').value=date;}
+    project.readerVersion=READER_VERSION;project.readerDiagnostics=reports;project.readerWarnings=readerWarnings;
+    project.people=people;project.demo=false;project.firstId='';project.adjustments=[];selected=people[0]?.id;progress(`Lectura terminada: ${people.length} personas propuestas. Revisa cada fila.`,100);persist();
     step(2);toast('Lectura experimental terminada. Comprueba también si falta alguna persona.');
   }catch(e){const message=e?.message||'No se ha podido iniciar el lector. Recarga la página y vuelve a analizar las fotos.';progress(`Lectura no completada. ${message}`,0);toast(message);if(worker){await worker.terminate().catch(()=>{});worker=null;}}
-  finally{busy=false;$('analyze').disabled=!photos.front||!photos.back;$('demo').disabled=false;$('front').disabled=false;$('back').disabled=false;}
+  finally{busy=false;$('analyze').disabled=!photos.front||!photos.back;$('demo').disabled=false;$('front').disabled=false;$('back').disabled=false;$('frontRotate').disabled=false;$('backRotate').disabled=false;}
 }
 $('analyze').onclick=analyze;
 function rangeKey(){const r=shiftRange(project);return `${r.start}-${r.end}`;}
 function isReviewed(p){return p.reviewed||p.reviewedRanges?.includes(rangeKey());}
 function relevantPeople(){const r=shiftRange(project);return project.people.filter(p=>p.states.some((s,i)=>slots[i]>=r.start&&slots[i]<r.end&&['caja','descanso','duda'].includes(s)));}
+function needsReadingCheck(p,r){
+  const states=p.states.filter((_,i)=>slots[i]>=r.start&&slots[i]<r.end);
+  return p.nameUncertain||states.includes('duda')||
+    (states.includes('caja')&&!p.states.includes('descanso'));
+}
 function renderSummary(){
   const r=shiftRange(project),people=rankPeople(relevantPeople(),project.firstId,r.start,r.end);
   const ranges=(p,state)=>personRanges(p,state,r.start,r.end).map(t=>`${clock(t.start)}–${clock(t.end)}`).join(', ');
-  $('readingSummary').innerHTML=`${!project.demo&&project.readerVersion!==4?'<p class="warning-box">Esta sesión conserva una lectura anterior. Vuelve a subir y analizar las dos fotos para aplicar el lector corregido.</p>':''}<h3>${esc(r.label)} · ${clock(r.start)}–${clock(r.end)}</h3><p class="caption">${people.length} personas con caja, descanso o lectura pendiente en este turno. Las horas iniciales del turno son ajustables arriba.</p>${people.length?`<ol class="summary-list">${people.map(p=>`<li><div><strong>${esc(p.name)}</strong>${p.nameUncertain?'<small class="warning-text">Nombre por comprobar</small>':''}<small>${(totalMinutes(p,r.start,r.end)/60).toLocaleString('es')} h de caja</small></div><div><span class="summary-label">Caja</span>${esc(ranges(p,'caja')||'Sin tramo confirmado')}${ranges(p,'duda')?`<small class="warning-text">Por leer: ${esc(ranges(p,'duda'))}</small>`:''}</div><div><span class="summary-label">Descanso</span>${esc(ranges(p,'descanso')||'No detectado · comprobar foto')}</div></li>`).join('')}</ol>`:'<p>No se han detectado tramos de caja en estas horas. Revisa el turno o la lectura.</p>'}<p class="warning-text">Lectura automática en pruebas: contrasta este resumen con las fotos.</p><label class="check"><input type="checkbox" id="confirmReading" ${people.length&&people.every(isReviewed)?'checked':''} ${people.length?'':'disabled'}> He comprobado los datos de este turno con las fotos</label>`;
+  const checks=people.filter(p=>!isReviewed(p)&&needsReadingCheck(p,r)).length;
+  const sectionsMissed=project.readerDiagnostics?.some(d=>d.layoutWarnings);
+  $('readingSummary').innerHTML=`${!project.demo&&project.readerVersion!==READER_VERSION?'<p class="warning-box">Esta sesión conserva una lectura anterior. Vuelve a subir y analizar las dos fotos para aplicar el lector corregido.</p>':''}<h3>${esc(r.label)} · ${clock(r.start)}–${clock(r.end)}</h3><p class="caption">${people.length} personas con caja, descanso o lectura pendiente en este turno. Las horas iniciales del turno son ajustables arriba.</p>${sectionsMissed?'<p class="warning-box">No se han podido asociar todas las filas a su nombre. Comprueba si falta alguien.</p>':''}${checks?`<p class="warning-box">${checks} ${checks===1?'fila con dudas. Empieza por esa.':'filas con dudas. Empieza por esas.'}</p>`:''}${people.length?`<ol class="summary-list">${people.map(p=>`<li class="${!isReviewed(p)&&needsReadingCheck(p,r)?'summary-check':''}"><div><button type="button" class="summary-edit" data-edit-person="${esc(p.id)}" aria-label="Revisar ${esc(p.name)}">${esc(p.name)}</button>${p.nameUncertain?'<small class="warning-text">Nombre por comprobar</small>':''}<small>${(totalMinutes(p,r.start,r.end)/60).toLocaleString('es')} h de caja</small></div><div><span class="summary-label">Caja</span>${esc(ranges(p,'caja')||'Sin tramo confirmado')}${ranges(p,'duda')?`<small class="warning-text">Por leer: ${esc(ranges(p,'duda'))}</small>`:''}</div><div><span class="summary-label">Descanso</span>${esc(ranges(p,'descanso')||(p.states.includes('descanso')?'Fuera del tramo seleccionado':'No detectado · comprobar foto'))}</div></li>`).join('')}</ol>`:'<p>No se han detectado tramos de caja en estas horas. Revisa el turno o la lectura.</p>'}<p class="warning-text">Lectura automática en pruebas: contrasta este resumen con las fotos.</p><label class="check"><input type="checkbox" id="confirmReading" ${people.length&&people.every(isReviewed)?'checked':''} ${people.length?'':'disabled'}> He comprobado los datos de este turno con las fotos</label>`;
+  for(const button of $('readingSummary').querySelectorAll('[data-edit-person]')){
+    button.onclick=()=>{
+      selected=button.dataset.editPerson;$('corrections').open=true;renderPeople();
+      $('personEditor').scrollIntoView({block:'start'});$('personName').focus({preventScroll:true});
+    };
+  }
   $('confirmReading').onchange=e=>{for(const p of people){p.reviewedRanges=(p.reviewedRanges||[]).filter(k=>k!==rangeKey());if(p.reviewedRanges.length>=100)p.reviewedRanges.shift();if(e.target.checked)p.reviewedRanges.push(rangeKey());else p.reviewed=false;}persist();};
 }
 function syncShift(){const r=shiftRange(project);$('shift').value=project.shift||'day';$('shiftReview').value=project.shift||'day';$('shiftStart').value=clock(r.start);$('shiftEnd').value=clock(r.end);}
@@ -80,24 +137,32 @@ function current(){return project.people.find(p=>p.id===selected);}
 function renderEditor(){const p=current();$('emptyEditor').hidden=!!p;$('personEditor').hidden=!p;if(!p)return;
   $('personName').value=p.name;$('personBox').value=p.box||'';$('personHours').textContent=`${(totalMinutes(p)/60).toLocaleString('es')} horas asignadas a caja`;$('reviewed').checked=p.reviewed;$('breakKind').value=p.breakKind||'';
   $('firstPerson').textContent=p.id===project.firstId?'✓ Primer cajero':'Hacer primer cajero';
-  $('rangeStart').innerHTML=slots.map((t,i)=>`<option value="${i}">${clock(t)}</option>`).join('');$('rangeEnd').innerHTML=slots.map((t,i)=>`<option value="${i+1}">${clock(t+30)}</option>`).join('');$('rangeEnd').value=slots.length;
+  const range=shiftRange(project),firstSlot=slots.indexOf(range.start);
+  const suspect=p.states.findIndex((state,i)=>state==='duda'&&slots[i]>=range.start&&slots[i]<range.end);
+  const editSlot=suspect>=0?suspect:Math.max(0,firstSlot);
+  $('rangeStart').innerHTML=slots.map((t,i)=>`<option value="${i}">${clock(t)}</option>`).join('');$('rangeEnd').innerHTML=slots.map((t,i)=>`<option value="${i+1}">${clock(t+30)}</option>`).join('');$('rangeStart').value=editSlot;$('rangeEnd').value=editSlot+1;
   $('breakWarning').textContent=p.states.includes('descanso')?'Comprueba que cada descanso coincide con su casilla AM del MOT.':'No se ha localizado un descanso. Comprueba el MOT y márcalo si corresponde.';
-  const photo=photos[p.source];$('sourceWrap').hidden=!photo;if(photo)drawSource(p,photo);
+  const photo=photos[p.source];$('sourceWrap').hidden=!photo||Boolean(p.sourceRow&&!photo.layout);if(!$('sourceWrap').hidden)drawSource(p,photo);
 }
 function drawSource(p,photo){
-  if(p.sourceRow&&photo.layout){const section=photo.layout.sections[p.sourceRow.sectionIndex],row=section?.rows[p.sourceRow.rowIndex];if(!row)return;const canvas=$('sourceCrop'),ctx=canvas.getContext('2d');canvas.width=photo.canvas.width;canvas.height=68;ctx.fillStyle='white';ctx.fillRect(0,0,canvas.width,canvas.height);for(let x=section.left;x<section.right;x++)ctx.drawImage(photo.canvas,x,section.path[x]+row.offset-12,1,24,x,28,1,30);ctx.font='11px sans-serif';ctx.fillStyle='#31533c';for(let t=540;t<=1260;t+=60)ctx.fillText(clock(t),timeX(section,t),17);ctx.fillText(p.name,6,50);return;}
+  if(p.sourceRow&&photo.layout){const section=photo.layout.sections[p.sourceRow.sectionIndex],row=section?.rows[p.sourceRow.rowIndex];if(!row)return;const canvas=$('sourceCrop'),ctx=canvas.getContext('2d');canvas.width=photo.canvas.width;canvas.height=68;ctx.fillStyle='white';ctx.fillRect(0,0,canvas.width,canvas.height);for(let x=section.left;x<section.right;x++)ctx.drawImage(photo.canvas,x,section.path[x]+row.offset-12,1,24,x,28,1,30);ctx.font='11px sans-serif';ctx.fillStyle='#31533c';for(let t=540;t<=1260;t+=60)ctx.fillText(clock(t),timeX(section,t),17);const patch=namePatch(photo.raw,row.circle,photo.nameAlignment);
+  const printed=document.createElement('canvas');printed.width=patch.width;printed.height=patch.height;
+  printed.getContext('2d').putImageData(new ImageData(patch.data,patch.width,patch.height),0,0);
+  ctx.drawImage(printed,5,28,Math.max(1,section.left-10),30);return;}
 const c=$('sourceCrop'),ctx=c.getContext('2d'),h=Math.max(55,photo.canvas.height*.038),y=Math.max(0,p.sourceY-h/2);c.width=photo.canvas.width;c.height=h+28;ctx.fillStyle='#edf2e7';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(photo.canvas,0,y,c.width,h,0,28,c.width,h);ctx.font=`${Math.max(10,photo.canvas.width*.01)}px sans-serif`;ctx.fillStyle='#31533c';const grid=p.grid||gridAt(photo,p.sourceY);for(let t=540;t<=1260;t+=60){const x=grid.x5+(t-300)/30*grid.step;ctx.fillText(clock(t),x,18);ctx.fillStyle='#a34f39';ctx.fillRect(x,25,1,h);ctx.fillStyle='#31533c';}}
 $('personName').onchange=()=>{const p=current();if(!p)return;const name=$('personName').value.trim();if(!name)return;p.ocrName??=p.name;nameMemory=rememberName(nameMemory,p.ocrName,name);try{localStorage.setItem('organizador-cajas-nombres-v1',JSON.stringify(nameMemory));}catch{toast('No se ha podido recordar el nombre en este dispositivo.');}p.name=name;p.nameUncertain=false;p.reviewed=false;p.reviewedRanges=[];persist();renderPeople();};
 $('personBox').onchange=()=>{const p=current(),v=$('personBox').value;if(v&&(!Number.isInteger(Number(v))||Number(v)<1||Number(v)>99)){toast('Usa un número de caja entre 1 y 99.');return;}p.box=v?Number(v):'';persist();};
 $('reviewed').onchange=()=>{current().reviewed=$('reviewed').checked;current().reviewedRanges=[];persist();renderPeople();};$('breakKind').onchange=()=>{current().breakKind=$('breakKind').value;current().reviewed=false;current().reviewedRanges=[];persist();renderSummary();};
 $('firstPerson').onclick=()=>{project.firstId=project.firstId===selected?'':selected;persist();renderPeople();};$('firstSelect').onchange=()=>{project.firstId=$('firstSelect').value;persist();renderPeople();};
 $('removePerson').onclick=()=>{const p=current();if(!p||!confirm(`¿Eliminar a ${p.name} de esta lista?`))return;project.people=project.people.filter(a=>a.id!==p.id);project.adjustments=(project.adjustments||[]).filter(a=>a.personId!==p.id&&a.otherId!==p.id);if(project.firstId===p.id)project.firstId='';persist();renderPeople();};
+$('rangeStart').onchange=()=>{if(Number($('rangeEnd').value)<=Number($('rangeStart').value))$('rangeEnd').value=Number($('rangeStart').value)+1;};
 $('applyRange').onclick=()=>{const p=current(),a=Number($('rangeStart').value),b=Number($('rangeEnd').value);if(b<=a){toast('La hora final debe ser posterior a la inicial.');return;}for(let i=a;i<b;i++)p.states[i]=$('paintState').value;p.reviewed=false;p.reviewedRanges=[];persist();renderPeople();};
 $('addPerson').onclick=()=>{const p={id:crypto.randomUUID(),name:'Nombre pendiente',source:null,states:slots.map(()=>'fuera'),reviewed:false,box:'',confidence:0,priority:0};project.people.push(p);selected=p.id;persist();renderPeople();$('personName').focus();$('personName').select();};
 $('boxes').onchange=()=>{const a=$('boxes').value.split(',').map(s=>Number(s.trim()));if(!a.length||a.some(x=>!Number.isInteger(x)||x<1||x>99)||new Set(a).size!==a.length){toast('Indica números de caja distintos, del 1 al 99, separados por comas.');$('boxes').value=project.boxes.join(', ');return;}project.boxes=a;persist();};
 $('demand').onchange=()=>{const s=$('demand').value.trim();if(!s){project.demand=null;persist();return;}const a=s.split(',').map(n=>n.trim()===''?null:Number(n));if(a.length!==slots.length||a.some(n=>n!==null&&(!Number.isInteger(n)||n<0||n>40))){toast('Indica exactamente 25 cifras, una por media hora, o deja el campo vacío.');return;}project.demand=a;persist();};
 function generate(){if(!project.people.length){toast('Todavía no hay cajeros en la lista.');return;}const range=shiftRange(project);result=buildSchedule(project.people,project.boxes,project.firstId,project.demand,{...range,adjustments:project.adjustments||[]});result.label=range.label;result.blocks=halfHourBlocks(result.blocks);const unreviewed=relevantPeople().filter(p=>!isReviewed(p)),issues=[...result.issues.map(i=>i.text)];if(unreviewed.length)issues.unshift(`${unreviewed.length} personas pendientes de contrastar con el MOT.`);
-  if(!project.demo&&project.readerVersion!==4)issues.unshift('Lectura antigua: vuelve a analizar las dos fotos con el lector corregido.');
+  if(project.readerDiagnostics?.some(d=>d.layoutWarnings)&&unreviewed.length)issues.unshift('Comprueba si falta alguna fila que el lector no pudo situar.');
+  if(!project.demo&&project.readerVersion!==READER_VERSION)issues.unshift('Lectura antigua: vuelve a analizar las dos fotos con el lector corregido.');
   if(relevantPeople().some(p=>p.nameUncertain&&!isReviewed(p)))issues.unshift('Hay nombres con lecturas distintas pendientes de comprobar.');
   if(relevantPeople().some(p=>p.name.startsWith('Nombre pendiente')))issues.unshift('Hay personas sin nombre confirmado.');
   result.provisional=issues.length>0;
@@ -111,13 +176,21 @@ function plainText(){if(!result)return '';return `LISTA DE CAJAS · ${project.da
 $('copy').onclick=async()=>{const text=(result?.provisional?'PROVISIONAL · Pendiente de revisión\n':'')+plainText();try{await navigator.clipboard.writeText(text);toast('Lista copiada.');}catch{download('lista-cajas.txt',text,'text/plain');}};
 function download(name,content,type='application/json'){const a=document.createElement('a'),u=URL.createObjectURL(new Blob([content],{type}));a.href=u;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(u),3000);}
 $('saveProject').onclick=()=>download(`cajas-${project.date||'proyecto'}.json`,JSON.stringify(project,null,2));
-$('openProject').onchange=async e=>{try{const file=e.target.files[0];if(!file)return;if(file.size>2000000)throw new Error('El archivo es demasiado grande.');const next=upgradeProject(JSON.parse(await file.text()));if(project.people.length&&!confirm('Se sustituirá la sesión actual. ¿Continuar?'))return;project=next;selected=null;photos={};syncForm();persist();step(2);toast('Proyecto abierto. Las fotos no se guardan en el proyecto.');}catch(e){toast(e.message);}finally{e.target.value='';}};
+$('openProject').onchange=async e=>{try{const file=e.target.files[0];if(!file)return;if(file.size>2000000)throw new Error('El archivo es demasiado grande.');const next=upgradeProject(JSON.parse(await file.text()));if(project.people.length&&!confirm('Se sustituirá la sesión actual. ¿Continuar?'))return;project=next;selected=null;clearPhotos();syncForm();persist();step(2);toast('Proyecto abierto. Las fotos no se guardan en el proyecto.');}catch(e){toast(e.message);}finally{e.target.value='';}};
+function clearPhotos(){
+  photos={};
+  for(const key of ['front','back']){
+    photoLoads[key]++;$(key).value='';$(key+'Preview').hidden=true;$(key+'Preview').removeAttribute('src');
+    $(key+'Label').classList.remove('has-image');$(key+'Rotate').hidden=true;
+  }
+  $('analyze').disabled=true;
+}
 function syncForm(){syncShift();$('date').value=project.date||'';$('boxes').value=project.boxes.join(', ');$('demand').value=project.demand?project.demand.map(n=>n??'').join(', '):'';}
 $('exportFeedback').onclick=()=>{download(`prueba-organizador-cajas-${project.date}.json`,JSON.stringify({version:'0.3.0',readerVersion:project.readerVersion||1,readerDiagnostics:project.readerDiagnostics||[],date:project.date,photoCount:Object.keys(photos).length,detectedPeople:project.people.length,reviewed:project.people.filter(p=>p.reviewed).length,unknownCells:project.people.reduce((a,p)=>a+p.states.filter(s=>s==='duda').length,0),unlocatedBreaks:project.people.filter(p=>!p.states.includes('descanso')).length,issues:result?.issues.map(x=>({time:clock(slots[x.i]),type:x.text.startsWith('Caja')?'duplicate-box':x.text.startsWith('Faltan')?'missing-box':x.text.startsWith('Revisar')?'unknown-cell':'demand-mismatch'}))||[],notes:'Añade aquí qué falló, sin incluir nombres ni fotos.'},null,2));toast('Informe sin nombres ni fotos descargado. Puedes añadir tus observaciones.');};
 $('reset').onclick=()=>{if(!confirm('¿Borrar nombres, horarios, fotos y correcciones de nombres guardadas en este dispositivo? Los archivos ya descargados se conservan.'))return;localStorage.removeItem('organizador-cajas-v1');localStorage.removeItem('organizador-cajas-nombres-v1');location.reload();};
 $('demo').onclick=()=>{if(project.people.length&&!confirm('¿Sustituir la sesión actual por un ejemplo ficticio?'))return;
   const make=(name,ranges,box='')=>{const states=slots.map(()=>'fuera');for(const [start,end,state]of ranges)for(let i=0;i<slots.length;i++)if(slots[i]>=start&&slots[i]<end)states[i]=state;return {id:crypto.randomUUID(),name,states,box,reviewed:false,priority:0,confidence:100};};
-  project={schema:1,date:localDate(),store:'Tienda de ejemplo',demo:true,shift:project.shift||'morning',shiftStart:shiftRange(project).start,shiftEnd:shiftRange(project).end,adjustments:[],firstId:'',rulesVersion:2,boxes:[...DEFAULT_BOXES],demand:null,people:[make('Persona A',[[540,600,'caja'],[600,630,'descanso'],[630,870,'caja']]),make('Persona B',[[540,630,'caja'],[630,660,'descanso'],[660,870,'caja']]),make('Persona C',[[570,660,'caja'],[660,690,'descanso'],[690,870,'caja']]),make('Persona D',[[810,1020,'caja'],[1020,1050,'descanso'],[1050,1290,'caja']]),make('Persona E',[[810,1050,'caja'],[1050,1080,'descanso'],[1080,1290,'caja']]),make('Persona F',[[960,1110,'caja'],[1110,1140,'descanso'],[1140,1290,'caja']])]};photos={};selected=null;syncForm();persist();step(2);toast('Ejemplo ficticio abierto. Elige el turno y genera la hoja.');};
+  project={schema:1,date:localDate(),store:'Tienda de ejemplo',demo:true,shift:project.shift||'morning',shiftStart:shiftRange(project).start,shiftEnd:shiftRange(project).end,adjustments:[],firstId:'',rulesVersion:2,boxes:[...DEFAULT_BOXES],demand:null,people:[make('Persona A',[[540,600,'caja'],[600,630,'descanso'],[630,870,'caja']]),make('Persona B',[[540,630,'caja'],[630,660,'descanso'],[660,870,'caja']]),make('Persona C',[[570,660,'caja'],[660,690,'descanso'],[690,870,'caja']]),make('Persona D',[[810,1020,'caja'],[1020,1050,'descanso'],[1050,1290,'caja']]),make('Persona E',[[810,1050,'caja'],[1050,1080,'descanso'],[1080,1290,'caja']]),make('Persona F',[[960,1110,'caja'],[1110,1140,'descanso'],[1140,1290,'caja']])]};clearPhotos();selected=null;syncForm();persist();step(2);toast('Ejemplo ficticio abierto. Elige el turno y genera la hoja.');};
 $('beginCalibration').onclick=()=>{const p=photos[$('calPhoto').value];if(!p){toast('Carga esa foto primero.');return;}calClicks=[];const c=$('calCanvas');c.hidden=false;c.width=p.canvas.width;c.height=p.canvas.height;c.getContext('2d').drawImage(p.canvas,0,0);$('calStatus').textContent='1 de 2: pulsa en el inicio de las 05:00 de una escala horaria.';};
 $('calCanvas').onclick=e=>{if(!calClicks)return;const c=$('calCanvas'),r=c.getBoundingClientRect(),point={x:(e.clientX-r.left)*c.width/r.width,y:(e.clientY-r.top)*c.height/r.height};calClicks.push(point);const ctx=c.getContext('2d');ctx.fillStyle='#e34425';ctx.beginPath();ctx.arc(point.x,point.y,8,0,Math.PI*2);ctx.fill();
   if(calClicks.length===1){$('calStatus').textContent='2 de 2: pulsa en el inicio de las 21:00 de la misma escala.';return;}const [a,b]=calClicks;calClicks=null;if(b.x-a.x<c.width*.3){$('calStatus').textContent='Las marcas están demasiado juntas o invertidas. Vuelve a marcar la escala.';return;}
